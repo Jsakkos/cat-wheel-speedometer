@@ -1,0 +1,28 @@
+services:
+  cat-wheel-monitor:
+    build: .
+    container_name: cat-wheel-monitor
+    restart: unless-stopped
+
+    # Load all environment variables from .env file
+    env_file:
+      - .env
+
+    network_mode: host
+
+    volumes:
+      - ./logs:/app/logs
+      - /etc/localtime:/etc/localtime:ro
+
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import requests; requests.get('http://${ESP32_IP}/capture', timeout=5)" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
