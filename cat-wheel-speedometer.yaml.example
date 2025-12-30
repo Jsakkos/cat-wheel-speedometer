@@ -1,0 +1,319 @@
+esphome:
+  name: esphome-web-4ece08
+  friendly_name: cat-wheel-speedo
+  min_version: 2025.9.0
+  name_add_mac_suffix: false
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+
+# Allow Over-The-Air updates
+ota:
+- platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# ============================================================================
+# WHEEL CONFIGURATION - ADJUST THESE FOR YOUR SETUP
+# ============================================================================
+
+substitutions:
+  # Wheel specifications
+  wheel_diameter_cm: "108.0"        # One Fast Cat wheel diameter in cm
+  num_magnets: "9"                  # Number of magnets on wheel
+  
+  # Calculated values
+  # Circumference = π × diameter
+  wheel_circumference_cm: "339.29"  # 108 × 3.14159
+  
+  # Distance per magnet = circumference / num_magnets
+  distance_per_magnet_cm: "37.699"   # 339.29 / 9
+  
+  # Timing configuration
+  debounce_ms: "80"                 # Debounce time for reed switch (ms)
+  timeout_sec: "15"                  # Timeout for "wheel stopped" detection (seconds)
+
+# ============================================================================
+# UART FOR NEXTION DISPLAY (optional)
+# ============================================================================
+
+uart:
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 9600
+
+# ============================================================================
+# NEXTION DISPLAY (optional)
+# ============================================================================
+
+display:
+  - platform: nextion
+    id: nextion_display
+    update_interval: 200ms  # Update display 5 times per second
+    
+    # This lambda runs every update_interval
+    lambda: |-
+      // Update speed value
+      it.set_component_text_printf("speed", "%.1f", id(wheel_speed).state);
+      
+      // Update distance value (in km)
+      it.set_component_text_printf("dist", "%.2f", id(total_distance).state);
+      
+      // Update session time
+      if (id(session_active).state) {
+        int duration = (millis() - id(session_start_time)) / 1000;
+        int minutes = duration / 60;
+        int seconds = duration % 60;
+        it.set_component_text_printf("time", "%02d:%02d", minutes, seconds);
+      } else {
+        it.set_component_text("time", "00:00");
+      }
+
+# ============================================================================
+# BINARY SENSOR - REED SWITCH
+# ============================================================================
+
+binary_sensor:
+  # Reed switch sensor
+  - platform: gpio
+    id: reed_switch
+    pin:
+      number: GPIO14 # <-- Adjust to your GPIO pin
+      mode:
+        input: true
+        pullup: true
+      inverted: true  # Reed switch D0 goes LOW when magnet detected
+    
+    filters:
+      # Debounce filter to prevent false triggers
+      - delayed_on: ${debounce_ms}ms
+    
+    # Triggered when magnet passes
+    on_press:
+      then:
+        - lambda: |-
+            // Calculate time since last pulse
+            unsigned long current_time = millis();
+            unsigned long pulse_interval = current_time - id(last_pulse_time);
+            id(last_pulse_time) = current_time;
+            
+            // Only calculate speed if interval is reasonable (> debounce time)
+            if (pulse_interval > ${debounce_ms}) {
+              // Speed = distance / time
+              // (cm) / (ms) * 36 = km/h
+              // 36 comes from: (1m/100cm) * (1km/1000m) * (3600000ms/hr) = 36
+              float speed = (${distance_per_magnet_cm} / (float)pulse_interval) * 36.0;
+              
+              // Update speed sensor
+              id(wheel_speed).publish_state(speed);
+              
+              // Update distance (convert cm to km)
+              float new_distance = id(total_distance).state + (${distance_per_magnet_cm} / 100000.0);
+              id(total_distance).publish_state(new_distance);
+              
+              // Start session if not active
+              if (!id(session_active).state) {
+                id(session_active).publish_state(true);
+                id(session_start_time) = current_time;
+                id(session_start_distance) = id(total_distance).state;
+                ESP_LOGI("catwheel", "Session started!");
+              }
+            }
+  
+  # Session active indicator (internal)
+  - platform: template
+    id: session_active
+    name: "Cat Wheel Session Active"
+    device_class: running
+
+# ============================================================================
+# SENSORS
+# ============================================================================
+
+sensor:
+  # Current speed
+  - platform: template
+    id: wheel_speed
+    name: "Cat Wheel Speed"
+    unit_of_measurement: "km/h"
+    accuracy_decimals: 1
+    icon: "mdi:speedometer"
+    device_class: speed
+    state_class: measurement
+    update_interval: 500ms  # Check every 500ms for timeout
+    
+    # Check for timeout (wheel stopped)
+    lambda: |-
+      if (millis() - id(last_pulse_time) > (${timeout_sec} * 1000)) {
+        // Timeout - wheel stopped
+        if (id(session_active).state) {
+          id(session_active).publish_state(false);
+          ESP_LOGI("catwheel", "Session ended");
+        }
+        return 0.0;  // Set speed to 0
+      }
+      return id(wheel_speed).state;  // Return current value
+  
+  # Total distance (cumulative)
+  - platform: template
+    id: total_distance
+    name: "Cat Wheel Total Distance"
+    unit_of_measurement: "km"
+    accuracy_decimals: 3
+    icon: "mdi:map-marker-distance"
+    device_class: distance
+    state_class: total_increasing
+    update_interval: 1s
+    lambda: |-
+      // Initialize to 0.0 if NaN
+      if (isnan(id(total_distance).state)) {
+        return 0.0;
+      }
+      return id(total_distance).state;
+  
+  # Maximum speed during session
+  - platform: template
+    id: max_speed
+    name: "Cat Wheel Max Speed"
+    unit_of_measurement: "km/h"
+    accuracy_decimals: 1
+    icon: "mdi:speedometer"
+    device_class: speed
+    update_interval: 1s
+    
+    lambda: |-
+      float current_speed = id(wheel_speed).state;
+      static float max_speed_value = 0.0;
+      
+      if (id(session_active).state) {
+        if (current_speed > max_speed_value) {
+          max_speed_value = current_speed;
+        }
+        return max_speed_value;
+      } else {
+        // Reset max speed when session ends
+        max_speed_value = 0.0;
+        return 0.0;
+      }
+  
+  # Average speed during session
+  - platform: template
+    id: avg_speed
+    name: "Cat Wheel Average Speed"
+    unit_of_measurement: "km/h"
+    accuracy_decimals: 1
+    icon: "mdi:speedometer-medium"
+    device_class: speed
+    update_interval: 2s
+    
+    lambda: |-
+      if (id(session_active).state && id(session_start_time) > 0) {
+        unsigned long session_duration_ms = millis() - id(session_start_time);
+        if (session_duration_ms > 1000) {  // At least 1 second
+          // Average speed = total distance / time
+          float distance_km = id(total_distance).state - id(session_start_distance);
+          float duration_hours = session_duration_ms / 3600000.0;
+          if (duration_hours > 0) {
+            return distance_km / duration_hours;
+          }
+        }
+      }
+      return 0.0;
+  
+  # Session duration (in minutes)
+  - platform: template
+    id: session_duration
+    name: "Cat Wheel Session Duration"
+    unit_of_measurement: "min"
+    accuracy_decimals: 1
+    icon: "mdi:timer"
+    update_interval: 5s
+    
+    lambda: |-
+      if (id(session_active).state) {
+        return (millis() - id(session_start_time)) / 60000.0;
+      }
+      return 0.0;
+  
+  # WiFi Signal Strength
+  - platform: wifi_signal
+    name: "Cat Wheel WiFi Signal"
+    update_interval: 60s
+
+# ============================================================================
+# BUTTONS - HOME ASSISTANT CONTROLS
+# ============================================================================
+
+button:
+  # Reset total distance
+  - platform: template
+    name: "Reset Cat Wheel Distance"
+    icon: "mdi:restart"
+    on_press:
+      - lambda: |-
+          id(total_distance).publish_state(0.0);
+          ESP_LOGI("catwheel", "Total distance reset to 0");
+  
+  # Reset session (end current session)
+  - platform: template
+    name: "End Cat Wheel Session"
+    icon: "mdi:stop"
+    on_press:
+      - lambda: |-
+          id(session_active).publish_state(false);
+          id(wheel_speed).publish_state(0.0);
+          ESP_LOGI("catwheel", "Session manually ended");
+  
+  # Restart ESP32
+  - platform: restart
+    name: "Restart Cat Wheel Monitor"
+
+# ============================================================================
+# GLOBALS - INTERNAL STATE VARIABLES
+# ============================================================================
+
+globals:
+  # Time of last magnet detection (milliseconds)
+  - id: last_pulse_time
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+  
+  # Session start time (milliseconds)
+  - id: session_start_time
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+  
+  # Distance at session start (for average speed calculation)
+  - id: session_start_distance
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+
+# ============================================================================
+# TEXT SENSORS - ADDITIONAL INFO
+# ============================================================================
+
+text_sensor:
+  # ESPHome version
+  - platform: version
+    name: "Cat Wheel ESPHome Version"
+    hide_timestamp: true
+  
+  # WiFi info
+  - platform: wifi_info
+    ip_address:
+      name: "Cat Wheel IP Address"
+    ssid:
+      name: "Cat Wheel WiFi SSID"
